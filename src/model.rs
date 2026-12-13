@@ -99,7 +99,7 @@ impl day_persistence::ColumnValue for NodeKind {
 #[derive(Clone, PartialEq, Model)]
 #[model(table = "nodes", index("parent", "z"))]
 pub(crate) struct Node {
-    #[model(id)]
+    #[model(id, auto)]
     pub id: u64,
     /// The tree: a top-level node's parent is NULL; a group's children point at it. The
     /// reference is where the tree is stored; `children` below is an index over it.
@@ -747,8 +747,22 @@ pub(crate) fn selection() -> Signal<Vec<u64>> {
 // Scene queries (all plain reads over the store)
 // ---------------------------------------------------------------------------
 
+/// A fresh node id, never one this drawing handed out before: deleting the newest shapes
+/// does not free their ids, so an id a window still holds (a selection, a drag) never comes
+/// to mean a different shape. The container keeps the sequence in the file.
 fn next_id(store: Store<Keyed<Node>>) -> u64 {
-    store.with_untracked(|k| k.items().iter().map(|n| n.id).max().unwrap_or(0)) + 1
+    let key = doc()
+        .container
+        .as_ref()
+        .map(|c| c.next_key::<Node>())
+        .transpose()
+        .unwrap_or_else(|error| {
+            day::error!("allocate a node id: {error}");
+            None
+        });
+    key.unwrap_or_else(|| {
+        store.with_untracked(|k| k.items().iter().map(|n| n.id).max().unwrap_or(0)) + 1
+    })
 }
 
 /// Children of `parent`, bottom→top: O(1) from the relation index, already in z order.
@@ -968,22 +982,14 @@ pub(crate) fn duplicate_for_drag() -> Vec<u64> {
             .peek()
             .total_cmp(&store.elem(*b).z().peek())
     });
-    let mut next = next_id(store);
-    fn copy(
-        store: Store<Keyed<Node>>,
-        source: u64,
-        parent: Option<One<Node>>,
-        z: f64,
-        next: &mut u64,
-    ) -> u64 {
+    fn copy(store: Store<Keyed<Node>>, source: u64, parent: Option<One<Node>>, z: f64) -> u64 {
         let children = children_of(Some(source));
         let mut node = store.with_untracked(|rows| {
             rows.get(source)
                 .expect("`source` is a selected node or one of its children, so the store has it")
                 .clone()
         });
-        let id = *next;
-        *next += 1;
+        let id = next_id(store);
         node.id = id;
         node.parent = parent;
         node.children = Many::default();
@@ -995,7 +1001,6 @@ pub(crate) fn duplicate_for_drag() -> Vec<u64> {
                 child,
                 Some(One::to(id)),
                 store.elem(child).z().peek(),
-                next,
             );
         }
         id
@@ -1010,7 +1015,7 @@ pub(crate) fn duplicate_for_drag() -> Vec<u64> {
                 .map(|n| n.z)
                 .fold(0.0, f64::max)
         }) + 1.0;
-        copies.push(copy(store, id, parent, z, &mut next));
+        copies.push(copy(store, id, parent, z));
     }
     selection().set(copies.clone());
     copies
@@ -2184,7 +2189,6 @@ fn paste_text(text: &str, label: &'static str) {
     }
     let offset = paste_offset(text);
     let store = nodes();
-    let mut next = next_id(store);
     let mut z = children_of(None)
         .last()
         .map(|top| store.elem(*top).z().peek())
@@ -2197,11 +2201,9 @@ fn paste_text(text: &str, label: &'static str) {
         parent: Option<One<Node>>,
         z: f64,
         offset: f64,
-        next: &mut u64,
         fallback_fill: &mut impl FnMut(u64) -> String,
     ) -> u64 {
-        let id = *next;
-        *next += 1;
+        let id = next_id(store);
         match node {
             SvgNode::Image {
                 x,
@@ -2319,7 +2321,6 @@ fn paste_text(text: &str, label: &'static str) {
                         Some(One::to(id)),
                         i as f64 + 1.0,
                         offset,
-                        next,
                         fallback_fill,
                     );
                 }
@@ -2332,15 +2333,7 @@ fn paste_text(text: &str, label: &'static str) {
         let mut fallback = |id: u64| PALETTE[(id as usize) % PALETTE.len()].to_string();
         for node in &parsed {
             z += 1.0;
-            pasted.push(insert(
-                store,
-                node,
-                None,
-                z,
-                offset,
-                &mut next,
-                &mut fallback,
-            ));
+            pasted.push(insert(store, node, None, z, offset, &mut fallback));
         }
         // Inside the group: the unit's transient-selection snapshot is taken as the group
         // seals, and it must already say "the pasted nodes" (docs/model.md).
@@ -2839,14 +2832,39 @@ mod tests {
                 place_shape(NodeKind::Rect, 10.0, 20.0);
             })
             .expect("save");
-        assert_eq!(sql.len(), 1, "{sql:?}");
-        assert!(sql[0].starts_with(r#"INSERT INTO "nodes""#));
+        // One row insert; the rest records the node-id sequence in the same transaction.
+        let rows: Vec<_> = sql
+            .iter()
+            .filter(|s| !s.contains("_day_sequence"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{sql:?}");
+        assert!(rows[0].starts_with(r#"INSERT INTO "nodes""#));
 
         day::reactive::flush_sync();
         assert!(doc.stack.undo(), "one step removes it");
         assert_eq!(nodes().keys().len(), 0);
         assert!(doc.stack.redo());
         assert_eq!(nodes().keys().len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_shapes_id_is_not_handed_out_again() {
+        let doc = test_doc();
+        let first = place_shape(NodeKind::Rect, 0.0, 0.0);
+        day::reactive::flush_sync();
+        selection().set(vec![first]);
+        delete_selection();
+        day::reactive::flush_sync();
+        assert_eq!(nodes().keys().len(), 0);
+        let second = place_shape(NodeKind::Oval, 0.0, 0.0);
+        day::reactive::flush_sync();
+        assert!(second > first, "{second} reuses {first}");
+        // Undoing back past the delete brings the first shape back under its own id, beside
+        // the second rather than in place of it.
+        assert!(doc.stack.undo());
+        assert!(doc.stack.undo());
+        day::reactive::flush_sync();
+        assert_eq!(nodes().keys(), vec![first]);
     }
 
     #[test]
