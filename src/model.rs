@@ -538,9 +538,30 @@ pub(crate) fn new_doc() {
     install_doc(open_file_doc(PathBuf::from(name)));
 }
 
+/// The name a picked document imports under: its own name (reduced to the last path component,
+/// `.daysketch` added when missing), numbered "Name 2", "Name 3"… past every name `taken`
+/// reports. An import never lands on an existing drawing, which may be the open one, live
+/// under its connection.
+fn import_name(picked: Option<&str>, taken: impl Fn(&str) -> bool) -> String {
+    let base = picked
+        .and_then(|n| std::path::Path::new(n).file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| n.strip_suffix(".daysketch").unwrap_or(n).trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Imported");
+    let mut name = format!("{base}.daysketch");
+    let mut n = 2;
+    while taken(&name) {
+        name = format!("{base} {n}.daysketch");
+        n += 1;
+    }
+    name
+}
+
 /// File ▸ Open…: the platform picker. A file with a local path opens in place; a provider
-/// document (mobile content URI) is imported, copied into the app's documents and opened
-/// there, which is the cross-platform reading of "open".
+/// document (mobile content URI) is imported, copied into the app's documents under a name no
+/// drawing there has ([`import_name`]) and opened there, which is the cross-platform reading of
+/// "open".
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_doc_dialog() {
     day::task(async {
@@ -555,11 +576,21 @@ pub(crate) fn open_doc_dialog() {
             Some(p) => Some(p),
             None => match (file.read(), day_persistence::Sqlite::app_data_dir()) {
                 (Ok(bytes), Ok(dir)) => {
-                    let name = file
-                        .file_name()
-                        .unwrap_or_else(|| "Imported.daysketch".into());
+                    // A leftover journal beside a free name would replay into the import.
+                    let name = import_name(file.file_name().as_deref(), |name| {
+                        ["", "-wal", "-shm", "-journal"]
+                            .iter()
+                            .any(|suffix| dir.join(format!("{name}{suffix}")).exists())
+                    });
                     let dest = dir.join(name);
-                    std::fs::write(&dest, bytes).ok().map(|_| dest)
+                    // `create_new`: never replace a file that appeared since the check.
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)
+                        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+                        .ok()
+                        .map(|()| dest)
                 }
                 _ => None,
             },
@@ -571,8 +602,8 @@ pub(crate) fn open_doc_dialog() {
 }
 
 /// File ▸ Open… on the web: the browser picker. The picked bytes import into the OPFS pool
-/// under the file's own name (replacing a same-named drawing), then open as the current
-/// document; every open is an import, since a picked browser file has no in-place identity.
+/// under a name no drawing there has ([`import_name`]), then open as the current document;
+/// every open is an import, since a picked browser file has no in-place identity.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn open_doc_dialog() {
     day::task(async {
@@ -586,9 +617,10 @@ pub(crate) fn open_doc_dialog() {
         let Ok(storage) = day_persistence::Sqlite::web_storage() else {
             return;
         };
-        let (Some(name), Ok(bytes)) = (file.file_name(), file.read()) else {
+        let Ok(bytes) = file.read() else {
             return;
         };
+        let name = import_name(file.file_name().as_deref(), |name| storage.exists(name));
         if storage.import_db(&name, &bytes).is_ok() {
             install_doc(open_file_doc(PathBuf::from(name)));
         }
@@ -2424,6 +2456,31 @@ mod tests {
 
     fn test_doc() -> Rc<Doc> {
         install_test_doc()
+    }
+
+    #[test]
+    fn an_import_never_takes_an_existing_drawings_name() {
+        let taken = ["Plan.daysketch", "Plan 2.daysketch", "Imported.daysketch"];
+        let is_taken = |n: &str| taken.contains(&n);
+        assert_eq!(
+            import_name(Some("Plan.daysketch"), is_taken),
+            "Plan 3.daysketch"
+        );
+        assert_eq!(
+            import_name(Some("Fresh.daysketch"), is_taken),
+            "Fresh.daysketch"
+        );
+        assert_eq!(import_name(Some("Plan"), is_taken), "Plan 3.daysketch");
+        assert_eq!(import_name(None, is_taken), "Imported 2.daysketch");
+        assert_eq!(
+            import_name(Some(" .daysketch"), |_| false),
+            "Imported.daysketch"
+        );
+        assert_eq!(
+            import_name(Some("../../etc/Plan.daysketch"), |_| false),
+            "Plan.daysketch",
+            "a provider name never escapes the documents folder"
+        );
     }
 
     /// The parent's id, unwrapped from the reference: what the tree assertions compare.

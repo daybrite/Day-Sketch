@@ -452,8 +452,12 @@ pub(crate) struct Scene {
 pub(crate) struct SceneCells {
     /// The canvas's last laid-out size, the anchor for menu/toolbar zoom (its center).
     pub(crate) viewport: std::cell::Cell<(f64, f64)>,
+    /// The last click and tap, for the double-report guard and the double-click drill in
+    /// `canvas::handle_click`. Native only, like that code: wasm has no `std::time` clock.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) last_click:
         std::cell::Cell<Option<(std::time::Instant, f64, f64, canvas::ClickSource)>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) last_tap: std::cell::Cell<Option<(std::time::Instant, f64, f64)>>,
     /// Repeated pastes of the same payload step further (+16 each), so copies never stack
     /// invisibly; a new copy resets the ladder.
