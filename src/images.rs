@@ -207,7 +207,7 @@ pub(crate) fn insert_dialog() {
 mod tests {
     use super::*;
     use crate::model::{self, Node, NodeKind};
-    use day_persistence::{SqliteConnection, SqliteDriver, Value};
+    use day_persistence::{SqliteConnectionExt, SqliteDriver, Value};
 
     fn bytes() -> ImageBytes {
         include_bytes!("../resource/images/app_logo.png")
@@ -278,16 +278,19 @@ mod tests {
         doc.container.as_ref().unwrap().backup_to(&path).unwrap();
         {
             let mut connection = day_persistence::Sqlite::at(&path).open().unwrap();
-            let mut rows = Vec::new();
-            connection
-                .query(
+            let row: Option<Vec<Value>> = connection
+                .query_one(
                     "SELECT typeof(image_bytes), image_bytes FROM nodes WHERE id = ?",
                     &[Value::Int(id as i64)],
-                    &mut |row| rows.push(vec![row.get(0), row.get(1)]),
                 )
                 .unwrap();
-            assert_eq!(rows[0][0], Value::Text("blob".into()));
-            assert_eq!(rows[0][1], Value::Blob(bytes.0.as_ref().clone()));
+            assert_eq!(
+                row,
+                Some(vec![
+                    Value::Text("blob".into()),
+                    Value::Blob(bytes.0.as_ref().clone())
+                ])
+            );
         }
         {
             let reopened = day_persistence::ModelContainer::open(
